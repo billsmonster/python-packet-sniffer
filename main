@@ -1,0 +1,1057 @@
+#!/usr/bin/env python3
+"""
+Wireshark-Lite Packet Sniffer v3.1
+==================================
+Project Type: Networking / Cybersecurity Portfolio Project
+
+OVERVIEW
+--------
+This program is a lightweight packet sniffer built with Scapy. It captures
+live traffic on a network interface and performs basic protocol analysis.
+
+It is designed to demonstrate:
+- Understanding of the TCP/IP stack
+- Packet parsing and protocol identification
+- Basic network traffic inspection
+- Simple suspicious-traffic heuristics
+- Exporting packet metadata for later analysis
+
+FEATURES
+--------
+- Live packet capture
+- ARP / IPv4 / IPv6 / TCP / UDP / ICMP / DNS analysis
+- BPF filter support
+- Python-side filters for protocol / host / port
+- Colorized terminal output
+- Verbose payload preview
+- PCAP export
+- CSV export
+- JSONL export
+- Top talkers / top ports / top services / top conversations
+- Basic detection heuristics:
+    * High SYN counts
+    * High RST counts
+    * High DNS query counts
+    * Port-scan-like behavior
+- Windows-friendly privilege handling
+- Interface listing
+
+INSTALL
+-------
+pip install scapy
+
+WINDOWS NOTE
+------------
+For live sniffing on Windows, Npcap is usually required.
+"""
+
+# Standard library imports used for:
+# - argument parsing
+# - CSV/JSON export
+# - OS privilege checks
+# - regex sanitization of terminal output
+# - simple counters and sets for analytics
+# - timestamps for reporting
+import argparse
+import csv
+import json
+import os
+import re
+from collections import Counter, defaultdict
+from datetime import datetime
+
+# Scapy imports:
+# get_if_list -> list available interfaces
+# sniff       -> capture live packets
+# wrpcap      -> save captured traffic to PCAP
+from scapy.all import get_if_list, sniff, wrpcap
+
+# Protocol layer imports used for protocol detection and parsing
+from scapy.layers.dns import DNS
+from scapy.layers.inet import ICMP, IP, TCP, UDP
+from scapy.layers.inet6 import IPv6, ICMPv6EchoReply, ICMPv6EchoRequest
+from scapy.layers.l2 import ARP, Ether
+from scapy.packet import Raw
+
+
+# ---------------------------------------------------------------------
+# Configuration constants
+# ---------------------------------------------------------------------
+
+# Maximum number of bytes to preview from packet payload data.
+# This prevents huge payload dumps from overwhelming the screen.
+MAX_PAYLOAD_PREVIEW = 100
+
+# Maximum number of packets we will keep in memory for PCAP export.
+# This keeps the script from storing an unlimited number of packets.
+MAX_PCAP_PACKETS = 10000
+
+# Common ports mapped to service names.
+# This makes output more readable and shows protocol/application awareness.
+PORTS = {
+    20: "FTP-DATA",
+    21: "FTP",
+    22: "SSH",
+    23: "TELNET",
+    25: "SMTP",
+    53: "DNS",
+    67: "DHCP",
+    68: "DHCP",
+    80: "HTTP",
+    110: "POP3",
+    123: "NTP",
+    143: "IMAP",
+    161: "SNMP",
+    162: "SNMP-TRAP",
+    179: "BGP",
+    389: "LDAP",
+    443: "HTTPS",
+    445: "SMB",
+    514: "SYSLOG",
+    587: "SMTP-SUBMISSION",
+    993: "IMAPS",
+    995: "POP3S",
+    1433: "MSSQL",
+    3306: "MYSQL",
+    3389: "RDP",
+    5432: "POSTGRESQL",
+    8080: "HTTP-ALT",
+}
+
+# TCP flag bit values mapped to names.
+# These help us interpret connection behavior:
+# SYN = connection start, ACK = acknowledgment, RST = reset, etc.
+TCP_FLAGS = {
+    1: "FIN",
+    2: "SYN",
+    4: "RST",
+    8: "PSH",
+    16: "ACK",
+    32: "URG",
+    64: "ECE",
+    128: "CWR",
+}
+
+# ANSI color codes for prettier terminal output.
+# These improve readability during live captures.
+COLORS = {
+    "red": "\033[91m",
+    "green": "\033[92m",
+    "yellow": "\033[93m",
+    "blue": "\033[94m",
+    "magenta": "\033[95m",
+    "cyan": "\033[96m",
+    "white": "\033[97m",
+    "reset": "\033[0m",
+    "bold": "\033[1m",
+}
+
+
+# ---------------------------------------------------------------------
+# Utility/helper functions
+# ---------------------------------------------------------------------
+
+def sanitize_text(text):
+    """
+    Remove ANSI escape codes and replace control characters.
+
+    Why this matters:
+    Packet payloads sometimes contain binary or control characters that can
+    mess up terminal output. Sanitizing makes payload previews safer and cleaner.
+    """
+    no_ansi = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", text)
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", ".", no_ansi)
+
+
+def format_payload_preview(payload, limit=MAX_PAYLOAD_PREVIEW):
+    """
+    Return a small preview of packet payload data.
+
+    Behavior:
+    - If payload decodes as UTF-8, show a text preview
+    - Otherwise, show a hex preview
+    - Truncate long payloads to keep output readable
+
+    This is useful because many packets contain application-layer data.
+    """
+    if not payload:
+        return ""
+
+    preview = payload[:limit]
+    suffix = "..." if len(payload) > limit else ""
+
+    try:
+        decoded = sanitize_text(preview.decode("utf-8", errors="ignore"))
+        return f"data='{decoded}{suffix}'"
+    except Exception:
+        return f"hex={preview.hex()[:40]}{suffix}"
+
+
+def get_service_name(a, b):
+    """
+    Guess an application/service label from destination or source port.
+
+    Example:
+    - 80  -> HTTP
+    - 443 -> HTTPS
+    - 53  -> DNS
+
+    We check both ports because response traffic may have the server port as
+    the source port instead of the destination port.
+    """
+    return PORTS.get(a) or PORTS.get(b) or "UNKNOWN"
+
+
+def parse_tcp_flags(value):
+    """
+    Convert a numeric TCP flag bitmask into a readable string.
+
+    Example:
+    - 2  -> SYN
+    - 18 -> SYNACK
+    """
+    names = [name for bit, name in TCP_FLAGS.items() if value & bit]
+    return "".join(names) if names else "NONE"
+
+
+def packet_timestamp(packet):
+    """
+    Return both short and full timestamps for a packet.
+
+    We prefer the packet's capture timestamp if available.
+    If anything goes wrong, fall back to the current system time.
+    """
+    try:
+        dt = datetime.fromtimestamp(float(packet.time))
+    except Exception:
+        dt = datetime.now()
+
+    return dt.strftime("%H:%M:%S"), dt.isoformat()
+
+
+def colorize(text, color, enabled=True, bold=False):
+    """
+    Add ANSI color formatting to terminal output.
+
+    This is optional and can be disabled with --no-color.
+    """
+    if not enabled:
+        return text
+
+    prefix = f"{COLORS['bold'] if bold else ''}{COLORS.get(color, '')}"
+    return f"{prefix}{text}{COLORS['reset']}"
+
+
+# ---------------------------------------------------------------------
+# Main sniffer class
+# ---------------------------------------------------------------------
+
+class PacketSniffer:
+    """
+    Main class that owns the capture state, analytics, exports, and printing.
+
+    Why use a class?
+    ----------------
+    Grouping logic into a class makes the program easier to organize and extend.
+    It also keeps packet statistics and runtime state in one place.
+    """
+
+    def __init__(self, args):
+        """
+        Store parsed command-line arguments and initialize counters/containers.
+
+        Data structures:
+        - rows: packet metadata records for CSV/JSONL export
+        - captured_packets: actual Scapy packets for PCAP export
+        - Counters: protocol, IP, ports, services, conversations, alerts
+        """
+        self.args = args
+
+        # Structured records used for CSV/JSONL export
+        self.rows = []
+
+        # Raw Scapy packets used for optional PCAP export
+        self.captured_packets = []
+
+        # General stats counters
+        self.stats = Counter()
+        self.src_counter = Counter()
+        self.dst_counter = Counter()
+        self.proto_counter = Counter()
+        self.service_counter = Counter()
+        self.dest_port_counter = Counter()
+        self.conversation_counter = Counter()
+
+        # Heuristic detection counters
+        self.syn_by_src = Counter()
+        self.rst_by_src = Counter()
+        self.dns_by_src = Counter()
+
+        # Track unique destination ports touched by a source IP
+        # Useful for rough port-scan detection
+        self.ports_by_src = defaultdict(set)
+
+        # These sets prevent repeating the same alert over and over
+        self.alerted_syn = set()
+        self.alerted_scan = set()
+        self.alerted_dns = set()
+        self.alerted_rst = set()
+
+    def list_interfaces(self):
+        """
+        Print the network interfaces Scapy can see.
+
+        Helpful for:
+        - discovering the correct interface name
+        - troubleshooting sniffing issues
+        - Windows users selecting the right Npcap device
+        """
+        print("Available interfaces:")
+        try:
+            for i, iface in enumerate(get_if_list(), 1):
+                print(f"  {i:>2}. {iface}")
+        except Exception as e:
+            print(f"[!] Failed to list interfaces: {e}")
+
+    def has_privileges(self):
+        """
+        Best-effort privilege check.
+
+        Windows:
+            Uses IsUserAnAdmin() when possible
+        Linux/macOS:
+            Checks if effective UID is 0 (root)
+
+        Packet sniffing often requires elevated privileges.
+        """
+        if os.name == "nt":
+            try:
+                import ctypes
+                return bool(ctypes.windll.shell32.IsUserAnAdmin())
+            except Exception:
+                return False
+
+        try:
+            return os.geteuid() == 0
+        except Exception:
+            return False
+
+    def should_keep(self, info):
+        """
+        Apply optional Python-side filters after packet parsing.
+
+        Supported filters:
+        - --protocol
+        - --host
+        - --port
+
+        This is separate from BPF filters. BPF filters happen before packet
+        parsing; these happen after parsing.
+        """
+        return not (
+            (self.args.protocol and info["protocol"].lower() != self.args.protocol.lower())
+            or
+            (self.args.host and self.args.host not in (info["src_ip"], info["dst_ip"]))
+            or
+            (self.args.port is not None and self.args.port not in (info["src_port"], info["dst_port"]))
+        )
+
+    def maybe_alert(self, seen_set, key, msg):
+        """
+        Print an alert only once per source/condition.
+
+        Example:
+        If one host triggers the SYN threshold multiple times, we do not want
+        to spam the terminal with the same alert repeatedly.
+        """
+        if key not in seen_set:
+            seen_set.add(key)
+            print(colorize(msg, "red", enabled=not self.args.no_color, bold=True))
+
+    def update_metrics(self, info):
+        """
+        Update all packet counters and simple security heuristics.
+
+        This method drives:
+        - top talkers
+        - top ports
+        - top services
+        - conversation counts
+        - simple alerting
+        """
+        proto = info["protocol"]
+        src = info["src_ip"] or "N/A"
+        dst = info["dst_ip"] or "N/A"
+
+        # General counters
+        self.stats[proto] += 1
+        self.proto_counter[proto] += 1
+
+        if info["src_ip"]:
+            self.src_counter[src] += 1
+        if info["dst_ip"]:
+            self.dst_counter[dst] += 1
+        if info["service"] != "UNKNOWN":
+            self.service_counter[info["service"]] += 1
+        if info["dst_port"] is not None:
+            self.dest_port_counter[info["dst_port"]] += 1
+        if info["src_ip"] and info["dst_ip"]:
+            self.conversation_counter[(src, dst)] += 1
+
+        # TCP-specific heuristics
+        if proto == "TCP":
+            flags = info["flags"]
+
+            # Increment TCP flag counters for summary reporting
+            for f in ("FIN", "ACK", "RST", "SYN"):
+                if f in flags:
+                    self.stats[f"TCP_{f}"] += 1
+
+            # Heuristic: many SYNs from one source may suggest connection spray or scanning
+            if "SYN" in flags and "ACK" not in flags:
+                self.syn_by_src[src] += 1
+                if self.syn_by_src[src] >= self.args.syn_threshold:
+                    self.maybe_alert(
+                        self.alerted_syn,
+                        src,
+                        f"[ALERT] High SYN count from {src} ({self.syn_by_src[src]})"
+                    )
+
+            # Heuristic: many resets may indicate failed connections or scanning noise
+            if "RST" in flags:
+                self.rst_by_src[src] += 1
+                if self.rst_by_src[src] >= self.args.rst_threshold:
+                    self.maybe_alert(
+                        self.alerted_rst,
+                        src,
+                        f"[ALERT] High RST count from {src} ({self.rst_by_src[src]})"
+                    )
+
+            # Heuristic: many unique destination ports from one source may suggest scanning
+            if info["dst_port"] is not None and src != "N/A":
+                self.ports_by_src[src].add(info["dst_port"])
+                if len(self.ports_by_src[src]) >= self.args.scan_threshold:
+                    self.maybe_alert(
+                        self.alerted_scan,
+                        src,
+                        f"[ALERT] Possible port scan behavior from {src} "
+                        f"({len(self.ports_by_src[src])} unique destination ports)"
+                    )
+
+        # DNS-specific heuristic
+        elif proto == "DNS":
+            self.dns_by_src[src] += 1
+            if self.dns_by_src[src] >= self.args.dns_threshold:
+                self.maybe_alert(
+                    self.alerted_dns,
+                    src,
+                    f"[ALERT] High DNS query volume from {src} ({self.dns_by_src[src]})"
+                )
+
+    def extract_packet_info(self, packet):
+        """
+        Convert a raw Scapy packet into a normalized dictionary.
+
+        Why normalize?
+        --------------
+        Different protocols have different fields. A normalized record lets us:
+        - print packet summaries consistently
+        - export rows to CSV/JSONL
+        - run analytics without duplicating parsing logic
+        """
+        short_ts, full_ts = packet_timestamp(packet)
+
+        # Default metadata template
+        info = {
+            "timestamp": short_ts,
+            "timestamp_full": full_ts,
+            "src_mac": None,
+            "dst_mac": None,
+            "src_ip": None,
+            "dst_ip": None,
+            "ip_version": None,
+            "protocol": "OTHER",
+            "service": "UNKNOWN",
+            "src_port": None,
+            "dst_port": None,
+            "flags": "",
+            "payload_len": 0,
+            "payload_preview": "",
+            "arp_op": "",
+            "icmp_type": None,
+            "icmp_code": None,
+            "dns_query": "",
+            "transport_proto_num": None,
+            "ttl_hlim": None,
+            "notes": "",
+        }
+
+        # Layer 2 / Ethernet metadata
+        if packet.haslayer(Ether):
+            info["src_mac"] = packet[Ether].src
+            info["dst_mac"] = packet[Ether].dst
+
+        # Handle ARP separately because it is not IP traffic
+        if packet.haslayer(ARP):
+            a = packet[ARP]
+            arp_label = "request" if a.op == 1 else "reply" if a.op == 2 else f"unknown({a.op})"
+            info.update({
+                "protocol": "ARP",
+                "src_ip": a.psrc,
+                "dst_ip": a.pdst,
+                "src_mac": a.hwsrc,
+                "dst_mac": a.hwdst,
+                "arp_op": arp_label,
+                "notes": f"ARP {arp_label}",
+            })
+            return info
+
+        # Determine whether this is IPv4 or IPv6
+        is_ipv6 = False
+        if packet.haslayer(IP):
+            ip = packet[IP]
+            info.update({
+                "ip_version": 4,
+                "src_ip": ip.src,
+                "dst_ip": ip.dst,
+                "transport_proto_num": ip.proto,
+                "ttl_hlim": ip.ttl,
+            })
+        elif packet.haslayer(IPv6):
+            ip = packet[IPv6]
+            is_ipv6 = True
+            info.update({
+                "ip_version": 6,
+                "src_ip": ip.src,
+                "dst_ip": ip.dst,
+                "transport_proto_num": ip.nh,
+                "ttl_hlim": ip.hlim,
+            })
+        else:
+            # Non-IP traffic falls through as OTHER
+            return info
+
+        # TCP parsing
+        if packet.haslayer(TCP):
+            t = packet[TCP]
+            payload = bytes(t.payload)
+
+            info.update({
+                "protocol": "TCP",
+                "src_port": t.sport,
+                "dst_port": t.dport,
+                "flags": parse_tcp_flags(int(t.flags)),
+                "service": get_service_name(t.dport, t.sport),
+                "payload_len": len(payload),
+                "payload_preview": format_payload_preview(payload),
+            })
+
+        # UDP parsing
+        elif packet.haslayer(UDP):
+            u = packet[UDP]
+            payload = bytes(u.payload)
+
+            info.update({
+                "protocol": "DNS" if packet.haslayer(DNS) else "UDP",
+                "src_port": u.sport,
+                "dst_port": u.dport,
+                "service": get_service_name(u.dport, u.sport),
+                "payload_len": len(payload),
+                "payload_preview": format_payload_preview(payload),
+            })
+
+            # If this UDP packet contains DNS, try to extract the query name
+            if packet.haslayer(DNS):
+                try:
+                    q = packet[DNS].qd.qname if packet[DNS].qd and packet[DNS].qd.qname else ""
+                    if isinstance(q, bytes):
+                        q = q.decode(errors="ignore")
+                    info["dns_query"] = sanitize_text(str(q).rstrip("."))
+                except Exception:
+                    pass
+
+        # ICMP parsing
+        elif packet.haslayer(ICMP):
+            i = packet[ICMP]
+            info.update({
+                "protocol": "ICMP",
+                "icmp_type": i.type,
+                "icmp_code": i.code,
+            })
+
+        # Basic ICMPv6 detection
+        elif is_ipv6 and (packet.haslayer(ICMPv6EchoRequest) or packet.haslayer(ICMPv6EchoReply)):
+            info["protocol"] = "ICMPV6"
+
+        # Some other IP-based protocol
+        else:
+            info["protocol"] = "IP_OTHER"
+
+        return info
+
+    def format_info_line(self, info):
+        """
+        Convert normalized packet metadata into a human-readable terminal line.
+
+        This keeps the display logic separate from parsing logic.
+        That makes the code cleaner and easier to extend.
+        """
+        use_color = not self.args.no_color
+        ts = f"[{info['timestamp']}]"
+        proto = info["protocol"]
+
+        if proto == "ARP":
+            return (
+                f"{ts} {colorize('[ARP]', 'cyan', use_color)} "
+                f"{info['arp_op'].capitalize()}: {info['src_ip']} ({info['src_mac']}) -> "
+                f"{info['dst_ip']} ({info['dst_mac']})"
+            )
+
+        if proto == "TCP":
+            # Use color as a rough visual cue for packet state
+            c = "red" if "RST" in info["flags"] else "yellow" if "SYN" in info["flags"] and "ACK" not in info["flags"] else "green"
+            preview = f" {info['payload_preview']}" if self.args.verbose and info["payload_preview"] else ""
+            return (
+                f"{ts} {colorize(f'[TCP/{info['service']}]', c, use_color)} "
+                f"{info['src_ip']}:{info['src_port']} -> {info['dst_ip']}:{info['dst_port']} "
+                f"flags={info['flags']} payload={info['payload_len']}B{preview} "
+                f"MAC {info['src_mac'] or 'N/A'} -> {info['dst_mac'] or 'N/A'}"
+            )
+
+        if proto == "UDP":
+            preview = f" {info['payload_preview']}" if self.args.verbose and info["payload_preview"] else ""
+            return (
+                f"{ts} {colorize(f'[UDP/{info['service']}]', 'blue', use_color)} "
+                f"{info['src_ip']}:{info['src_port']} -> {info['dst_ip']}:{info['dst_port']} "
+                f"payload={info['payload_len']}B{preview} "
+                f"MAC {info['src_mac'] or 'N/A'} -> {info['dst_mac'] or 'N/A'}"
+            )
+
+        if proto == "DNS":
+            q = f" query={info['dns_query']}" if info["dns_query"] else ""
+            return (
+                f"{ts} {colorize('[UDP/DNS]', 'magenta', use_color)} "
+                f"{info['src_ip']}:{info['src_port']} -> {info['dst_ip']}:{info['dst_port']}"
+                f"{q} payload={info['payload_len']}B"
+            )
+
+        if proto == "ICMP":
+            return (
+                f"{ts} {colorize('[ICMP]', 'cyan', use_color)} "
+                f"{info['src_ip']} -> {info['dst_ip']} "
+                f"type={info['icmp_type']} code={info['icmp_code']} "
+                f"MAC {info['src_mac'] or 'N/A'} -> {info['dst_mac'] or 'N/A'}"
+            )
+
+        if proto == "ICMPV6":
+            return (
+                f"{ts} {colorize('[ICMPV6]', 'cyan', use_color)} "
+                f"{info['src_ip']} -> {info['dst_ip']} "
+                f"MAC {info['src_mac'] or 'N/A'} -> {info['dst_mac'] or 'N/A'}"
+            )
+
+        if proto == "IP_OTHER":
+            return (
+                f"{ts} {colorize('[IP]', 'white', use_color)} "
+                f"{info['src_ip']} -> {info['dst_ip']} "
+                f"proto={info['transport_proto_num']} "
+                f"MAC {info['src_mac'] or 'N/A'} -> {info['dst_mac'] or 'N/A'}"
+            )
+
+        return f"{ts} {colorize('[OTHER]', 'yellow', use_color)} Non-IP packet"
+
+    def store_row(self, info):
+        """
+        Save normalized metadata for CSV/JSONL export.
+
+        Only the structured fields are stored here.
+        """
+        self.rows.append({
+            k: info[k] for k in (
+                "timestamp",
+                "timestamp_full",
+                "ip_version",
+                "protocol",
+                "service",
+                "src_mac",
+                "dst_mac",
+                "src_ip",
+                "dst_ip",
+                "src_port",
+                "dst_port",
+                "flags",
+                "payload_len",
+                "dns_query",
+                "icmp_type",
+                "icmp_code",
+                "ttl_hlim",
+                "transport_proto_num",
+                "notes",
+            )
+        })
+
+    def write_csv(self):
+        """
+        Export collected packet metadata to CSV.
+
+        CSV is useful for:
+        - spreadsheet analysis
+        - sorting/filtering traffic
+        - portfolio screenshots
+        """
+        if not self.args.csv or not self.rows:
+            return
+
+        try:
+            with open(self.args.csv, "w", newline="", encoding="utf-8") as f:
+                fieldnames = list(self.rows[0].keys())
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(self.rows)
+
+            print(colorize(
+                f"[*] Saved CSV packet metadata to {self.args.csv}",
+                "green",
+                enabled=not self.args.no_color
+            ))
+        except Exception as e:
+            print(colorize(
+                f"[!] Failed to write CSV: {e}",
+                "red",
+                enabled=not self.args.no_color
+            ))
+
+    def write_jsonl(self):
+        """
+        Export packet metadata to JSONL (one JSON object per line).
+
+        JSONL is useful for:
+        - log pipelines
+        - scripts that process one record at a time
+        - future ingestion into SIEM-like tools
+        """
+        if not self.args.jsonl or not self.rows:
+            return
+
+        try:
+            with open(self.args.jsonl, "w", encoding="utf-8") as f:
+                for row in self.rows:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+            print(colorize(
+                f"[*] Saved JSONL packet metadata to {self.args.jsonl}",
+                "green",
+                enabled=not self.args.no_color
+            ))
+        except Exception as e:
+            print(colorize(
+                f"[!] Failed to write JSONL: {e}",
+                "red",
+                enabled=not self.args.no_color
+            ))
+
+    def save_pcap(self):
+        """
+        Save captured raw packets to PCAP.
+
+        PCAP output allows the capture to be opened later in Wireshark or
+        another packet-analysis tool.
+        """
+        if self.args.output and self.captured_packets:
+            try:
+                wrpcap(self.args.output, self.captured_packets)
+                print(colorize(
+                    f"[*] Saved {len(self.captured_packets)} packets to {self.args.output}",
+                    "green",
+                    enabled=not self.args.no_color
+                ))
+            except Exception as e:
+                print(colorize(
+                    f"[!] Failed to save PCAP: {e}",
+                    "red",
+                    enabled=not self.args.no_color
+                ))
+
+    def print_top_counter(self, title, counter, limit=5):
+        """
+        Generic helper to print the top N entries of a Counter.
+
+        Used for:
+        - top source IPs
+        - top destination IPs
+        - top ports
+        - top services
+        - top conversations
+        """
+        if counter:
+            print(colorize(title, "yellow", enabled=not self.args.no_color, bold=True))
+            for item, count in counter.most_common(limit):
+                print(f"  {str(item):<30} {count}")
+
+    def print_summary(self):
+        """
+        Print end-of-run analytics and alert summaries.
+
+        This is what turns the tool from a simple packet printer into a
+        lightweight network analysis tool.
+        """
+        total = sum(self.proto_counter.values())
+
+        if not total:
+            print(colorize("\n[!] No packets captured.", "yellow", enabled=not self.args.no_color))
+            return
+
+        print(f"\n{colorize('=' * 70, 'cyan', enabled=not self.args.no_color)}")
+        print(colorize("Capture Summary", "green", enabled=not self.args.no_color, bold=True))
+        print(colorize("=" * 70, "cyan", enabled=not self.args.no_color))
+        print(f"Total packets analyzed: {total}")
+        print(f"Unique protocols seen : {len(self.proto_counter)}\n")
+
+        print(colorize("Protocol Breakdown", "yellow", enabled=not self.args.no_color, bold=True))
+        for proto, count in self.proto_counter.most_common():
+            pct = (count / total) * 100
+            print(f"  {proto:<12} {count:>6} ({pct:5.1f}%) {'█' * int(pct / 2)}")
+
+        print()
+
+        for title, counter in (
+            ("Top Source IPs", self.src_counter),
+            ("Top Destination IPs", self.dst_counter),
+            ("Top Destination Ports", self.dest_port_counter),
+            ("Top Services", self.service_counter),
+        ):
+            self.print_top_counter(title, counter)
+            print()
+
+        if self.conversation_counter:
+            self.print_top_counter(
+                "Top Conversations",
+                Counter({f"{s} -> {d}": c for (s, d), c in self.conversation_counter.items()})
+            )
+
+        # Print TCP flag stats if they exist
+        tcp_keys = ["TCP_SYN", "TCP_ACK", "TCP_RST", "TCP_FIN"]
+        if any(k in self.stats for k in tcp_keys):
+            print(f"\n{colorize('TCP Flag Statistics', 'yellow', enabled=not self.args.no_color, bold=True)}")
+            for k in tcp_keys:
+                if k in self.stats:
+                    print(f"  {k:<10} {self.stats[k]}")
+
+        # Build a final list of unique alerts that fired
+        alerts = (
+            [f"High SYN count from {x}" for x in sorted(self.alerted_syn)]
+            + [f"Possible port scan from {x}" for x in sorted(self.alerted_scan)]
+            + [f"High DNS query volume from {x}" for x in sorted(self.alerted_dns)]
+            + [f"High RST count from {x}" for x in sorted(self.alerted_rst)]
+        )
+
+        if alerts:
+            print(f"\n{colorize('Triggered Alerts', 'red', enabled=not self.args.no_color, bold=True)}")
+            for a in alerts:
+                print(f"  - {a}")
+
+        print(colorize("=" * 70, "cyan", enabled=not self.args.no_color))
+
+    def packet_handler(self, packet):
+        """
+        Callback function executed for each captured packet.
+
+        Flow:
+        1. Parse packet into normalized dictionary
+        2. Apply optional filters
+        3. Store packet/raw metadata as needed
+        4. Update counters and heuristics
+        5. Print output
+        """
+        try:
+            info = self.extract_packet_info(packet)
+
+            if not self.should_keep(info):
+                return
+
+            # Keep raw packet if PCAP export is enabled
+            if self.args.output and len(self.captured_packets) < MAX_PCAP_PACKETS:
+                self.captured_packets.append(packet)
+
+            # Update counters and store normalized metadata
+            self.update_metrics(info)
+            self.store_row(info)
+
+            # Print as JSON or as formatted text
+            if self.args.json:
+                print(json.dumps(info, ensure_ascii=False))
+            else:
+                print(self.format_info_line(info))
+
+                # Optional raw payload preview in verbose mode
+                if self.args.verbose and packet.haslayer(Raw):
+                    raw_bytes = bytes(packet[Raw])
+                    if raw_bytes:
+                        print(f"  Raw data ({len(raw_bytes)} bytes): {format_payload_preview(raw_bytes)}")
+
+        except Exception as e:
+            self.stats["PARSE_ERROR"] += 1
+            print(colorize(
+                f"[PARSE ERROR] {str(e)[:120]}",
+                "red",
+                enabled=not self.args.no_color
+            ))
+
+    def run(self):
+        """
+        Main program runner.
+
+        Responsibilities:
+        - handle interface-list mode
+        - warn about privilege issues
+        - print startup settings
+        - start sniffing
+        - write outputs and summary on exit
+        """
+        if self.args.list_interfaces:
+            return self.list_interfaces()
+
+        # Sniffing usually needs elevated privileges
+        if not self.has_privileges():
+            print(colorize(
+                "[!] Warning: sniffing usually requires Administrator/root privileges.",
+                "yellow",
+                enabled=not self.args.no_color
+            ))
+
+            if os.name == "nt":
+                print("    Continuing anyway on Windows. If capture fails, run PyCharm or terminal as Administrator.")
+            elif not self.args.force:
+                print("    Re-run with sudo/root, or use --force to try anyway.")
+                return
+            else:
+                print("    Continuing due to --force.")
+
+        # Startup banner / configuration summary
+        print(colorize("=" * 70, "cyan", enabled=not self.args.no_color))
+        print(colorize("Wireshark-Lite Packet Sniffer v3.1", "green", enabled=not self.args.no_color, bold=True))
+        print(colorize("=" * 70, "cyan", enabled=not self.args.no_color))
+        print(f"Interface     : {self.args.interface or 'default'}")
+        print(f"Count         : {self.args.count or 'unlimited'}")
+        print(f"Timeout       : {self.args.timeout or 'none'}")
+        print(f"BPF Filter    : {self.args.filter or 'none'}")
+        print(f"Protocol      : {self.args.protocol or 'none'}")
+        print(f"Host          : {self.args.host or 'none'}")
+        print(f"Port          : {self.args.port if self.args.port is not None else 'none'}")
+        print(f"Verbose       : {'yes' if self.args.verbose else 'no'}")
+        print(f"JSON stdout   : {'yes' if self.args.json else 'no'}")
+        print(f"PCAP output   : {self.args.output or 'no'}")
+        print(f"CSV output    : {self.args.csv or 'no'}")
+        print(f"JSONL output  : {self.args.jsonl or 'no'}")
+        print(colorize("=" * 70, "cyan", enabled=not self.args.no_color))
+        print(colorize("[*] Starting capture...\n", "green", enabled=not self.args.no_color))
+
+        try:
+            sniff(
+                iface=self.args.interface,
+                prn=self.packet_handler,
+                store=False,
+                count=self.args.count if self.args.count > 0 else 0,
+                timeout=self.args.timeout,
+                filter=self.args.filter,
+            )
+
+        except PermissionError:
+            print(colorize(
+                "\n[!] Permission denied. Try running PyCharm as Administrator.",
+                "red",
+                enabled=not self.args.no_color
+            ))
+
+        except OSError as e:
+            print(colorize(
+                f"\n[!] Sniffing error: {e}",
+                "red",
+                enabled=not self.args.no_color
+            ))
+            if os.name == "nt":
+                print("    On Windows, make sure Npcap is installed.")
+                print("    Also try running PyCharm or your terminal as Administrator.")
+                print("    Use --list-interfaces to find a valid interface name.")
+
+        except KeyboardInterrupt:
+            print(colorize(
+                "\n[!] Capture stopped by user.",
+                "yellow",
+                enabled=not self.args.no_color
+            ))
+
+        finally:
+            # Always attempt to export and summarize on exit
+            self.save_pcap()
+            self.write_csv()
+            self.write_jsonl()
+            self.print_summary()
+
+
+# ---------------------------------------------------------------------
+# Argument parser
+# ---------------------------------------------------------------------
+
+def build_arg_parser():
+    """
+    Create and return the command-line argument parser.
+
+    This allows the tool to be flexible for:
+    - quick demos
+    - interface troubleshooting
+    - filtered captures
+    - exporting results
+    """
+    p = argparse.ArgumentParser(
+        description="Wireshark-lite packet sniffer with reporting and basic detections"
+    )
+
+    # Capture configuration
+    p.add_argument("-i", "--interface", help="Interface to sniff on")
+    p.add_argument("-c", "--count", type=int, default=0, help="Number of packets to capture")
+    p.add_argument("-t", "--timeout", type=int, help="Sniff duration in seconds")
+    p.add_argument("-f", "--filter", help='BPF filter such as "tcp" or "udp port 53"')
+
+    # Python-side post-parse filters
+    p.add_argument("--protocol", choices=["ARP", "TCP", "UDP", "DNS", "ICMP", "ICMPV6", "IP_OTHER", "OTHER"])
+    p.add_argument("--host", help="Only keep packets where source or destination matches this IP")
+    p.add_argument("--port", type=int, help="Only keep packets where source or destination port matches")
+
+    # Output controls
+    p.add_argument("-v", "--verbose", action="store_true", help="Show payload preview and raw payload preview")
+    p.add_argument("-j", "--json", action="store_true", help="Print packet metadata as JSON")
+    p.add_argument("--no-color", action="store_true", help="Disable colorized output")
+    p.add_argument("--force", action="store_true", help="Continue on non-Windows systems even if privilege check fails")
+    p.add_argument("--list-interfaces", action="store_true", help="List interfaces and exit")
+
+    # Export options
+    p.add_argument("-o", "--output", help="Save captured packets to PCAP")
+    p.add_argument("--csv", help="Save packet metadata to CSV")
+    p.add_argument("--jsonl", help="Save packet metadata to JSONL")
+
+    # Detection thresholds
+    p.add_argument("--syn-threshold", type=int, default=20, help="Alert threshold for SYN count from one source")
+    p.add_argument("--rst-threshold", type=int, default=15, help="Alert threshold for RST count from one source")
+    p.add_argument("--dns-threshold", type=int, default=25, help="Alert threshold for DNS query count from one source")
+    p.add_argument("--scan-threshold", type=int, default=15, help="Alert threshold for unique destination ports from one source")
+
+    # Version flag
+    p.add_argument("-V", "--version", action="version", version="%(prog)s 3.1")
+
+    return p
+
+
+# ---------------------------------------------------------------------
+# Program entry point
+# ---------------------------------------------------------------------
+
+def main():
+    """
+    Parse arguments, create the sniffer object, and run the program.
+    """
+    PacketSniffer(build_arg_parser().parse_args()).run()
+
+
+if __name__ == "__main__":
+    main()
